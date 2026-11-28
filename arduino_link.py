@@ -9,25 +9,37 @@ Status is sent on change and repeated every second as a heartbeat. Drive command
 repeated every 100 ms; the Arduino stops the motors if they stop arriving, so the robot
 halts if this program crashes or the cable is pulled.
 
-Never raises if the Arduino is missing or unplugged - it just keeps trying to reconnect.
+All serial I/O (connecting, the 2 s wait for the Arduino to reset, writes and reads) runs
+in a background thread, so send() / drive() never block the caller. Never raises if the
+Arduino is missing or unplugged - it just keeps trying to reconnect.
 """
 
 import glob
+import threading
 import time
 
 BAUD = 115200
 STATUS_HEARTBEAT = 1.0   # seconds
 DRIVE_RESEND = 0.1       # seconds - keep well under the Arduino's DRIVE_TIMEOUT_MS
 RECONNECT_EVERY = 3.0    # seconds
+RESET_WAIT = 2.0         # most Arduinos reset when the port opens; wait for the bootloader
+LOOP_PERIOD = 0.02       # seconds between worker passes
 
 
 class ArduinoLink:
     def __init__(self, port=None):
         self.port_arg = port
         self.ser = None
-        self.next_retry = 0.0
-        self.last_status, self.last_status_at = None, 0.0
-        self.last_drive, self.last_drive_at = None, 0.0
+        self._lock = threading.Lock()
+        self._stop = threading.Event()
+        self._wake = threading.Event()
+        self._status = None          # latest requested status / drive (set by the caller)
+        self._drive = None
+        self._sent_status, self._sent_status_at = None, 0.0
+        self._sent_drive, self._sent_drive_at = None, 0.0
+        self._rx = ""
+        self._thread = threading.Thread(target=self._run, name="arduino-link", daemon=True)
+        self._thread.start()
 
     @property
     def connected(self):
@@ -38,31 +50,96 @@ class ArduinoLink:
         candidates = sorted(glob.glob("/dev/ttyACM*") + glob.glob("/dev/ttyUSB*"))
         return candidates[0] if candidates else None
 
-    def _ensure_connected(self):
-        if self.ser is not None:
-            return True
-        now = time.monotonic()
-        if now < self.next_retry:
-            return False
-        self.next_retry = now + RECONNECT_EVERY
+    # ----- called from the main thread (never blocks)
+    def send(self, status):
+        """Drowsiness status, e.g. 'TIRED'. Sent on change, repeated as a heartbeat."""
+        msg = status.replace(" ", "")  # "NO FACE" -> "NOFACE"
+        with self._lock:
+            changed = msg != self._status
+            self._status = msg
+        if changed:
+            self._wake.set()
 
+    def drive(self, left, right):
+        """Wheel speeds -255..255. Sent immediately on change, otherwise every DRIVE_RESEND."""
+        cmd = (max(-255, min(255, int(left))), max(-255, min(255, int(right))))
+        with self._lock:
+            changed = cmd != self._drive
+            self._drive = cmd
+        if changed:
+            self._wake.set()
+
+    def poll(self):
+        """Kept for compatibility: replies are now read and printed by the worker thread."""
+
+    def close(self):
+        self._stop.set()
+        self._wake.set()
+        self._thread.join(timeout=RESET_WAIT + 1.0)
+        if self.ser is not None:
+            try:
+                self.ser.write(b"M 0 0\n")  # stop the motors on the way out
+                self.ser.flush()
+            except Exception:  # noqa: BLE001
+                pass
+            self._drop()
+
+    # ----- worker thread
+    def _run(self):
+        next_retry = 0.0
+        while not self._stop.is_set():
+            if self.ser is None:
+                now = time.monotonic()
+                if now >= next_retry:
+                    next_retry = now + RECONNECT_EVERY
+                    self._connect()
+                if self.ser is None:
+                    self._stop.wait(0.2)
+                    continue
+            self._service()
+            self._wake.wait(LOOP_PERIOD)
+            self._wake.clear()
+
+    def _connect(self):
         import serial  # pyserial
 
         port = self.port_arg or self.find_port()
         if not port:
-            return False
+            return
         try:
-            self.ser = serial.Serial(port, BAUD, timeout=0, write_timeout=0.5)
-            time.sleep(2)  # most Arduinos reset when the port opens; wait for the bootloader
-            self.ser.reset_input_buffer()
-            print(f"\nArduino connected on {port}")
+            ser = serial.Serial(port, BAUD, timeout=0, write_timeout=0.5)
         except Exception as e:  # noqa: BLE001
             print(f"\nCouldn't open {port}: {e}")
-            self.ser = None
-            return False
+            return
+        if self._stop.wait(RESET_WAIT):  # interruptible, unlike time.sleep()
+            ser.close()
+            return
+        try:
+            ser.reset_input_buffer()
+        except Exception:  # noqa: BLE001
+            ser.close()
+            return
+        print(f"\nArduino connected on {port}")
+        self.ser = ser
+        self._rx = ""
         # Force everything to be re-sent after a (re)connect
-        self.last_status = self.last_drive = None
-        return True
+        self._sent_status = self._sent_drive = None
+
+    def _service(self):
+        now = time.monotonic()
+        with self._lock:
+            status, drive = self._status, self._drive
+        if status is not None and (status != self._sent_status
+                                   or now - self._sent_status_at >= STATUS_HEARTBEAT):
+            if not self._write(status):
+                return
+            self._sent_status, self._sent_status_at = status, now
+        if drive is not None and (drive != self._sent_drive
+                                  or now - self._sent_drive_at >= DRIVE_RESEND):
+            if not self._write(f"M {drive[0]} {drive[1]}"):
+                return
+            self._sent_drive, self._sent_drive_at = drive, now
+        self._read()
 
     def _write(self, line):
         try:
@@ -73,54 +150,24 @@ class ArduinoLink:
             self._drop()
             return False
 
-    def send(self, status):
-        """Drowsiness status, e.g. 'TIRED'. Sent on change, repeated as a heartbeat."""
-        if not self._ensure_connected():
-            return
-        msg = status.replace(" ", "")  # "NO FACE" -> "NOFACE"
-        now = time.monotonic()
-        if msg == self.last_status and now - self.last_status_at < STATUS_HEARTBEAT:
-            return
-        if self._write(msg):
-            self.last_status, self.last_status_at = msg, now
-
-    def drive(self, left, right):
-        """Wheel speeds -255..255. Sent immediately on change, otherwise every DRIVE_RESEND."""
-        if not self._ensure_connected():
-            return
-        cmd = (max(-255, min(255, int(left))), max(-255, min(255, int(right))))
-        now = time.monotonic()
-        if cmd == self.last_drive and now - self.last_drive_at < DRIVE_RESEND:
-            return
-        if self._write(f"M {cmd[0]} {cmd[1]}"):
-            self.last_drive, self.last_drive_at = cmd, now
-
-    def poll(self):
+    def _read(self):
         """Print anything the Arduino sent back (handy when debugging the sketch)."""
-        if self.ser is None:
-            return
         try:
-            reply = self.ser.read(self.ser.in_waiting or 0)
+            data = self.ser.read(self.ser.in_waiting or 0)
         except Exception:  # noqa: BLE001
             self._drop()
             return
-        if reply:
-            for line in reply.decode(errors="replace").splitlines():
-                if line.strip():
-                    print(f"\nArduino: {line.strip()}")
+        if not data:
+            return
+        self._rx += data.decode(errors="replace")
+        *lines, self._rx = self._rx.split("\n")
+        for line in lines:
+            if line.strip():
+                print(f"\nArduino: {line.strip()}")
 
     def _drop(self):
+        ser, self.ser = self.ser, None
         try:
-            self.ser.close()
+            ser.close()
         except Exception:  # noqa: BLE001
             pass
-        self.ser = None
-
-    def close(self):
-        if self.ser is not None:
-            try:
-                self.ser.write(b"M 0 0\n")  # stop the motors on the way out
-                self.ser.flush()
-            except Exception:  # noqa: BLE001
-                pass
-            self._drop()
