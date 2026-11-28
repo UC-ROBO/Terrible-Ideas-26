@@ -1,16 +1,23 @@
 """
 Drowsiness detection - proof of concept (Raspberry Pi + Arduino).
 
-Webcam -> MediaPipe Face Landmarker -> Eye Aspect Ratio (EAR) + Mouth Aspect Ratio (MAR)
-       -> PERCLOS, long eye closures, yawns -> ALERT / TIRED / DROWSY
+Camera or video -> MediaPipe Face Landmarker (landmarks, blendshapes, head pose)
+       -> per-eye EAR, MAR, head pitch/yaw/roll
+       -> time-weighted PERCLOS, long eye closures, blinks, yawns, head nods
+       -> ALERT / TIRED / DROWSY (with hysteresis), escalating if the face is lost
+          while the driver looked impaired
        -> status sent to an Arduino over USB serial
+
+The decision logic lives in fatigue.py; this file handles the camera, the window and output.
 
 Setup (Raspberry Pi OS 64-bit):
     sudo apt install espeak-ng          # offline text-to-speech
-    pip install mediapipe opencv-python numpy pyserial
+    pip install -r requirements.txt
 
 Run:
-    python drowsiness_poc.py                          # window, auto-detect Arduino
+    python drowsiness_poc.py                          # window, camera 0, auto-detect Arduino
+    python drowsiness_poc.py --source 1               # another camera
+    python drowsiness_poc.py --source drive.mp4       # replay a recording (uses its timestamps)
     python drowsiness_poc.py --headless               # no window (e.g. no monitor / over SSH)
     python drowsiness_poc.py --port /dev/ttyACM0      # pick the Arduino port explicitly
     python drowsiness_poc.py --no-serial              # run without an Arduino (laptop testing)
@@ -18,9 +25,9 @@ Run:
     python drowsiness_poc.py --drive                  # also drive the robot with the keyboard
     python teleop.py                                  # just drive, no camera
 
-Needs arduino_link.py and teleop.py in the same folder.
+Needs arduino_link.py, fatigue.py and teleop.py in the same folder.
 The first run downloads the face landmarker model (~4 MB) next to this script.
-For the first 3 seconds, look at the camera with your eyes open to calibrate.
+For the first 3 seconds, look at the camera with your eyes open and mouth closed to calibrate.
 
 Serial protocol: see arduino_link.py.
 
@@ -34,9 +41,9 @@ import random
 import shutil
 import subprocess
 import sys
+import threading
 import time
 import urllib.request
-from collections import deque
 from pathlib import Path
 
 # The pip OpenCV wheel's Qt window looks for fonts inside the package and warns when
@@ -51,6 +58,8 @@ from mediapipe.tasks import python as mp_tasks
 from mediapipe.tasks.python import vision
 
 from arduino_link import ArduinoLink
+from fatigue import (CALIBRATING, DROWSY, LEFT_EYE, MOUTH, RIGHT_EYE, Config,
+                     FatigueDetector, observation_from_landmarks)
 from teleop import KeyboardTeleop
 
 MODEL_URL = (
@@ -58,24 +67,6 @@ MODEL_URL = (
     "face_landmarker/float16/1/face_landmarker.task"
 )
 MODEL_PATH = Path(__file__).with_name("face_landmarker.task")
-
-# Face mesh landmark indices, ordered p1..p6 (corner, top, top, corner, bottom, bottom)
-RIGHT_EYE = [33, 160, 158, 133, 153, 144]
-LEFT_EYE = [362, 385, 387, 263, 373, 380]
-MOUTH = [61, 291, 13, 14]  # left corner, right corner, upper inner lip, lower inner lip
-
-# Tunables
-CALIBRATION_SECONDS = 3.0
-CLOSED_RATIO = 0.70      # eye "closed" when EAR < 70% of your open-eye baseline
-PERCLOS_WINDOW = 30.0    # seconds
-LONG_CLOSURE = 1.5       # seconds of continuous closure -> DROWSY immediately
-YAWN_MAR = 0.6           # mouth opening / mouth width
-YAWN_MIN_DURATION = 1.5  # seconds the mouth must stay open to count as a yawn
-YAWN_WINDOW = 60.0       # seconds
-
-PERCLOS_TIRED = 0.15
-PERCLOS_DROWSY = 0.25
-YAWNS_TIRED = 2
 
 # --------------------------------------------------------------------------- spoken messages
 # One message is picked at random each time the status changes to that state.
@@ -93,7 +84,7 @@ VOICE_MESSAGES = {
         "You look like hell.",
     ],
 }
-SPEECH_COOLDOWN = 5.0   # seconds; stops repeats if the status flickers between states
+SPEECH_COOLDOWN = 5.0   # seconds; extra guard against repeats
 SPEECH_RATE = 160       # words per minute (espeak-ng / say)
 
 COLOURS = {  # BGR
@@ -173,25 +164,97 @@ class Speaker:
             self.proc.terminate()
 
 
-# --------------------------------------------------------------------------- detection
+# --------------------------------------------------------------------------- frame sources
+
+class CameraSource:
+    """Reads the camera in a background thread and keeps only the newest frame.
+
+    CAP_PROP_BUFFERSIZE is ignored by many V4L2 drivers, so reading in the main loop can
+    return frames that are several hundred ms old. Draining the camera continuously here
+    means the detector always gets the latest one, and a slow frame never piles up a queue.
+    """
+
+    def __init__(self, index, width, height):
+        self.cap = cv2.VideoCapture(index)
+        self.cap.set(cv2.CAP_PROP_FRAME_WIDTH, width)
+        self.cap.set(cv2.CAP_PROP_FRAME_HEIGHT, height)
+        self.cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
+        if not self.cap.isOpened():
+            raise SystemExit(f"Couldn't open camera {index} (try --source 1).")
+        self.mirror = True
+        self._cond = threading.Condition()
+        self._frame, self._t, self._seq, self._read_seq = None, 0.0, 0, 0
+        self._running = True
+        self._thread = threading.Thread(target=self._reader, name="camera", daemon=True)
+        self._thread.start()
+
+    def _reader(self):
+        while self._running:
+            ok, frame = self.cap.read()
+            t = time.monotonic()
+            with self._cond:
+                if not ok:
+                    self._running = False
+                else:
+                    self._frame, self._t, self._seq = frame, t, self._seq + 1
+                self._cond.notify_all()
+
+    def read(self, timeout=2.0):
+        """(ok, frame, timestamp). Waits for a frame newer than the last one returned."""
+        with self._cond:
+            self._cond.wait_for(lambda: self._seq != self._read_seq or not self._running, timeout)
+            if self._seq == self._read_seq:
+                return False, None, None
+            self._read_seq = self._seq
+            return True, self._frame, self._t
+
+    def release(self):
+        self._running = False
+        self._thread.join(timeout=1.0)
+        self.cap.release()
+
+
+class VideoFileSource:
+    """Reads every frame of a recording in order, timestamped by the video, not the clock."""
+
+    def __init__(self, path):
+        self.cap = cv2.VideoCapture(str(path))
+        if not self.cap.isOpened():
+            raise SystemExit(f"Couldn't open video file {path}.")
+        self.mirror = False
+        self.fps = self.cap.get(cv2.CAP_PROP_FPS) or 30.0
+        self.n = 0
+
+    def read(self):
+        ok, frame = self.cap.read()
+        if not ok:
+            return False, None, None
+        t = self.cap.get(cv2.CAP_PROP_POS_MSEC) / 1000.0
+        if t <= 0 and self.n:  # some containers don't report positions
+            t = self.n / self.fps
+        self.n += 1
+        return True, frame, t
+
+    def release(self):
+        self.cap.release()
+
+
+def open_source(source, width, height):
+    if source.isdigit():
+        return CameraSource(int(source), width, height)
+    if source.startswith("/dev/video"):
+        return CameraSource(source, width, height)
+    if not Path(source).exists():
+        raise SystemExit(f"--source {source!r} is neither a camera number nor an existing file.")
+    return VideoFileSource(source)
+
+
+# --------------------------------------------------------------------------- helpers
 
 def ensure_model():
     if not MODEL_PATH.exists():
         print("Downloading face landmarker model...")
         urllib.request.urlretrieve(MODEL_URL, MODEL_PATH)
-
-
-def eye_aspect_ratio(pts, idx):
-    p = pts[idx]
-    vertical = np.linalg.norm(p[1] - p[5]) + np.linalg.norm(p[2] - p[4])
-    horizontal = np.linalg.norm(p[0] - p[3])
-    return vertical / (2.0 * horizontal) if horizontal else 0.0
-
-
-def mouth_aspect_ratio(pts):
-    left, right, top, bottom = pts[MOUTH]
-    width = np.linalg.norm(left - right)
-    return np.linalg.norm(top - bottom) / width if width else 0.0
 
 
 def put(frame, text, y, colour=(255, 255, 255), scale=0.6, thickness=1):
@@ -206,7 +269,9 @@ def darken(frame, x1, y1, x2, y2, alpha=0.55):
 
 def parse_args():
     ap = argparse.ArgumentParser(description="Realtime drowsiness detector")
-    ap.add_argument("--camera", type=int, default=0, help="camera index (default 0)")
+    ap.add_argument("--source", default="0",
+                    help="camera number (0, 1, ...), /dev/videoN, or a video file (default 0)")
+    ap.add_argument("--camera", dest="source", help=argparse.SUPPRESS)  # old name for --source
     ap.add_argument("--width", type=int, default=640, help="capture width (lower = faster)")
     ap.add_argument("--height", type=int, default=480, help="capture height")
     ap.add_argument("--port", help="Arduino serial port (default: auto-detect)")
@@ -220,6 +285,48 @@ def parse_args():
     return ap.parse_args()
 
 
+def draw_hud(frame, res, pts, cfg, fps, arduino, teleop):
+    h, w = frame.shape[:2]
+    if pts is not None:
+        for i in LEFT_EYE + RIGHT_EYE + MOUTH:
+            cv2.circle(frame, tuple(pts[i].astype(int)), 2, (255, 255, 0), -1)
+    status = res.status
+    colour = COLOURS[status]
+    darken(frame, 0, 0, min(w, 460), 290)
+    darken(frame, 0, h - (60 if teleop else 35), min(w, 380), h)
+    put(frame, status, 40, colour, scale=1.1, thickness=2)
+    if res.reason:
+        put(frame, res.reason, 65, colour)
+    if status == CALIBRATING:
+        put(frame, "Look at the camera, eyes open, mouth closed", 65)
+    if res.ear is not None:
+        base_txt = f" (baseline {res.baseline_ear:.3f})" if res.baseline_ear else ""
+        put(frame, f"EAR {res.ear:.3f}{base_txt}", 95)
+    if res.ratio is not None:
+        put(frame, f"Eye open {res.ratio * 100:.0f}%  [{res.eye_source}]"
+            + ("  CLOSED" if res.closed else ""), 120)
+    if res.mar is not None:
+        thr = f" / yawn > {res.yawn_threshold:.2f}" if res.yawn_threshold else ""
+        put(frame, f"MAR {res.mar:.2f}{thr}", 145)
+    if res.pitch is not None:
+        put(frame, f"Pitch {res.pitch:+.0f}  yaw {res.yaw:+.0f}  roll {res.roll:+.0f}", 170)
+    perclos = f"{res.perclos * 100:.0f}%" if res.perclos_valid else "warming up"
+    put(frame, f"PERCLOS ({int(cfg.perclos_window)}s) {perclos}", 195)
+    put(frame, f"Eyes closed {res.closure:.1f}s  (longest {res.longest_closure:.1f}s)", 220)
+    put(frame, f"Blinks {res.blink_rate:.0f}/min  {res.blink_duration * 1000:.0f} ms"
+        f"  lid {res.close_speed:.1f}/{res.reopen_speed:.1f}", 245)
+    put(frame, f"Yawns {res.yawns}  nods {res.nods}  (last {int(cfg.yawn_window)}s)", 270)
+    link = "off" if not arduino else ("ok" if arduino.connected else "--")
+    put(frame, f"q: quit  c: recalibrate  {fps:.0f} FPS  Arduino {link}",
+        h - 15, (180, 180, 180), scale=0.5)
+    if teleop:
+        put(frame, f"Drive: {teleop.describe()}", h - 40, (255, 255, 255), scale=0.5)
+    if status == DROWSY:
+        cv2.rectangle(frame, (0, 0), (w - 1, h - 1), colour, 12)
+
+
+# --------------------------------------------------------------------------- main
+
 def main():
     args = parse_args()
     ensure_model()
@@ -227,15 +334,11 @@ def main():
         base_options=mp_tasks.BaseOptions(model_asset_path=str(MODEL_PATH)),
         running_mode=vision.RunningMode.VIDEO,
         num_faces=1,
+        output_face_blendshapes=True,                # eyeBlinkLeft/Right, jawOpen, ...
+        output_facial_transformation_matrixes=True,  # 4x4 matrix -> pitch / yaw / roll
     )
 
-    cap = cv2.VideoCapture(args.camera)
-    cap.set(cv2.CAP_PROP_FRAME_WIDTH, args.width)
-    cap.set(cv2.CAP_PROP_FRAME_HEIGHT, args.height)
-    cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)  # always process the newest frame, not a stale one
-    if not cap.isOpened():
-        raise SystemExit("Couldn't open the camera (try --camera 1).")
-
+    source = open_source(args.source, args.width, args.height)
     arduino = None if args.no_serial else ArduinoLink(args.port)
     speaker = None if args.no_tts else Speaker()
 
@@ -250,26 +353,21 @@ def main():
         print("Driving: w/a/s/d or arrows, x/space = stop, +/- = speed"
               + ("" if args.headless else " (keys work in the terminal or the camera window)"))
 
-    # State
-    baseline = None
-    calib_samples, calib_start = [], None
-    eye_samples = deque()   # (time, eyes_closed)
-    yawn_times = deque()
-    closed_since = None
-    yawn_since = None
-    last_ts = 0
+    cfg = Config()
+    detector = FatigueDetector(cfg)
+    last_ts = -1
     prev_status = None
     fps, fps_t, fps_n = 0.0, time.monotonic(), 0
 
     try:
         with vision.FaceLandmarker.create_from_options(options) as landmarker:
             while True:
-                ok, frame = cap.read()
+                ok, frame, now = source.read()
                 if not ok:
                     break
-                frame = cv2.flip(frame, 1)
+                if source.mirror:
+                    frame = cv2.flip(frame, 1)
                 h, w = frame.shape[:2]
-                now = time.monotonic()
 
                 ts = max(last_ts + 1, int(now * 1000))  # must strictly increase
                 last_ts = ts
@@ -278,108 +376,47 @@ def main():
                     mp.Image(image_format=mp.ImageFormat.SRGB, data=rgb), ts
                 )
 
-                ear = mar = None
-                pts = None
+                obs = pts = None
                 if result.face_landmarks:
                     pts = np.array([(lm.x * w, lm.y * h) for lm in result.face_landmarks[0]])
-                    ear = (eye_aspect_ratio(pts, LEFT_EYE) + eye_aspect_ratio(pts, RIGHT_EYE)) / 2
-                    mar = mouth_aspect_ratio(pts)
+                    blendshapes = ({c.category_name: c.score for c in result.face_blendshapes[0]}
+                                   if result.face_blendshapes else None)
+                    matrix = (result.facial_transformation_matrixes[0]
+                              if result.facial_transformation_matrixes else None)
+                    obs = observation_from_landmarks(pts, blendshapes, matrix)
 
-                    if baseline is None:
-                        calib_start = calib_start or now
-                        calib_samples.append(ear)
-                        if now - calib_start >= CALIBRATION_SECONDS:
-                            baseline = float(np.median(calib_samples))
-                    else:
-                        closed = ear < baseline * CLOSED_RATIO
-                        eye_samples.append((now, closed))
-                        closed_since = (closed_since or now) if closed else None
-
-                        if mar > YAWN_MAR:
-                            yawn_since = yawn_since or now
-                        elif yawn_since is not None:
-                            if now - yawn_since >= YAWN_MIN_DURATION:
-                                yawn_times.append(now)
-                            yawn_since = None
-                else:
-                    closed_since = None
-                    yawn_since = None
-
-                # Drop old samples
-                while eye_samples and now - eye_samples[0][0] > PERCLOS_WINDOW:
-                    eye_samples.popleft()
-                while yawn_times and now - yawn_times[0] > YAWN_WINDOW:
-                    yawn_times.popleft()
-
-                perclos = sum(c for _, c in eye_samples) / len(eye_samples) if eye_samples else 0.0
-                closure = now - closed_since if closed_since else 0.0
-
-                # Decide status
-                if ear is None:
-                    status = "NO FACE"
-                elif baseline is None:
-                    status = "CALIBRATING"
-                elif closure >= LONG_CLOSURE or perclos >= PERCLOS_DROWSY:
-                    status = "DROWSY"
-                elif perclos >= PERCLOS_TIRED or len(yawn_times) >= YAWNS_TIRED:
-                    status = "TIRED"
-                else:
-                    status = "ALERT"
+                res = detector.update(now, obs)
+                status = res.status
 
                 # Output
                 if arduino:
                     arduino.send(status)
                     if teleop:
                         arduino.drive(*teleop.wheel_speeds())
-                    arduino.poll()
                 if status != prev_status:
-                    print(f"{time.strftime('%H:%M:%S')}  {status}"
-                          f"  (PERCLOS {perclos * 100:.0f}%, yawns {len(yawn_times)})")
+                    why = f" - {res.reason}" if res.reason else ""
+                    print(f"{time.strftime('%H:%M:%S')}  {status}{why}"
+                          f"  (PERCLOS {res.perclos * 100:.0f}%, yawns {res.yawns},"
+                          f" nods {res.nods}, blinks {res.blink_rate:.0f}/min)")
                     if speaker:
                         speaker.on_status_change(status, prev_status)
                     prev_status = status
 
+                wall = time.monotonic()
                 fps_n += 1
-                if now - fps_t >= 1.0:
-                    fps, fps_t, fps_n = fps_n / (now - fps_t), now, 0
+                if wall - fps_t >= 1.0:
+                    fps, fps_t, fps_n = fps_n / (wall - fps_t), wall, 0
 
                 if args.headless:
                     continue
 
-                # HUD
-                if pts is not None:
-                    for i in LEFT_EYE + RIGHT_EYE + MOUTH:
-                        cv2.circle(frame, tuple(pts[i].astype(int)), 2, (255, 255, 0), -1)
-                colour = COLOURS[status]
-                darken(frame, 0, 0, min(w, 420), 215)
-                darken(frame, 0, h - (60 if teleop else 35), min(w, 360), h)
-                put(frame, status, 40, colour, scale=1.1, thickness=2)
-                if status == "CALIBRATING":
-                    put(frame, "Look at the camera with your eyes open", 70)
-                if ear is not None:
-                    base_txt = f" (open baseline {baseline:.3f})" if baseline else ""
-                    put(frame, f"EAR {ear:.3f}{base_txt}", 100)
-                    put(frame, f"MAR {mar:.2f}", 125)
-                put(frame, f"PERCLOS ({int(PERCLOS_WINDOW)}s) {perclos * 100:.0f}%", 150)
-                put(frame, f"Eyes closed for {closure:.1f}s", 175)
-                put(frame, f"Yawns (last {int(YAWN_WINDOW)}s) {len(yawn_times)}", 200)
-                link = "off" if not arduino else ("ok" if arduino.ser else "--")
-                put(frame, f"q: quit  c: recalibrate  {fps:.0f} FPS  Arduino {link}",
-                    h - 15, (180, 180, 180), scale=0.5)
-                if teleop:
-                    put(frame, f"Drive: {teleop.describe()}", h - 40, (255, 255, 255), scale=0.5)
-                if status == "DROWSY":
-                    cv2.rectangle(frame, (0, 0), (w - 1, h - 1), colour, 12)
-
+                draw_hud(frame, res, pts, cfg, fps, arduino, teleop)
                 cv2.imshow("Drowsiness PoC", frame)
                 key = cv2.waitKey(1) & 0xFF
                 if key == ord("q"):
                     break
                 if key == ord("c"):
-                    baseline, calib_samples, calib_start = None, [], None
-                    eye_samples.clear()
-                    yawn_times.clear()
-                    closed_since = yawn_since = None
+                    detector.reset()
                 elif teleop and key != 255:
                     teleop.handle_key(chr(key))
     except KeyboardInterrupt:
@@ -391,7 +428,7 @@ def main():
             arduino.close()
         if speaker:
             speaker.close()
-        cap.release()
+        source.release()
         cv2.destroyAllWindows()
 
 
