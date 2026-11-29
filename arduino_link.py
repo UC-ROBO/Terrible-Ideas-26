@@ -18,17 +18,14 @@ import glob
 import threading
 import time
 
-BAUD = 115200
-STATUS_HEARTBEAT = 1.0   # seconds
-DRIVE_RESEND = 0.1       # seconds - keep well under the Arduino's DRIVE_TIMEOUT_MS
-RECONNECT_EVERY = 3.0    # seconds
-RESET_WAIT = 2.0         # most Arduinos reset when the port opens; wait for the bootloader
-LOOP_PERIOD = 0.02       # seconds between worker passes
+from config import SerialConfig
 
 
 class ArduinoLink:
-    def __init__(self, port=None):
-        self.port_arg = port
+    def __init__(self, port=None, cfg=None):
+        """port overrides cfg.port. Timing and baud come from the `serial:` config section."""
+        self.cfg = cfg or SerialConfig()
+        self.port_arg = port or self.cfg.port
         self.ser = None
         self._lock = threading.Lock()
         self._stop = threading.Event()
@@ -61,7 +58,7 @@ class ArduinoLink:
             self._wake.set()
 
     def drive(self, left, right):
-        """Wheel speeds -255..255. Sent immediately on change, otherwise every DRIVE_RESEND."""
+        """Wheel speeds -255..255. Sent immediately on change, otherwise every drive_resend s."""
         cmd = (max(-255, min(255, int(left))), max(-255, min(255, int(right))))
         with self._lock:
             changed = cmd != self._drive
@@ -75,7 +72,7 @@ class ArduinoLink:
     def close(self):
         self._stop.set()
         self._wake.set()
-        self._thread.join(timeout=RESET_WAIT + 1.0)
+        self._thread.join(timeout=self.cfg.reset_wait + 1.0)
         if self.ser is not None:
             try:
                 self.ser.write(b"M 0 0\n")  # stop the motors on the way out
@@ -91,13 +88,13 @@ class ArduinoLink:
             if self.ser is None:
                 now = time.monotonic()
                 if now >= next_retry:
-                    next_retry = now + RECONNECT_EVERY
+                    next_retry = now + self.cfg.reconnect_every
                     self._connect()
                 if self.ser is None:
                     self._stop.wait(0.2)
                     continue
             self._service()
-            self._wake.wait(LOOP_PERIOD)
+            self._wake.wait(self.cfg.loop_period)
             self._wake.clear()
 
     def _connect(self):
@@ -107,11 +104,11 @@ class ArduinoLink:
         if not port:
             return
         try:
-            ser = serial.Serial(port, BAUD, timeout=0, write_timeout=0.5)
+            ser = serial.Serial(port, self.cfg.baud, timeout=0, write_timeout=0.5)
         except Exception as e:  # noqa: BLE001
             print(f"\nCouldn't open {port}: {e}")
             return
-        if self._stop.wait(RESET_WAIT):  # interruptible, unlike time.sleep()
+        if self._stop.wait(self.cfg.reset_wait):  # interruptible, unlike time.sleep()
             ser.close()
             return
         try:
@@ -130,12 +127,12 @@ class ArduinoLink:
         with self._lock:
             status, drive = self._status, self._drive
         if status is not None and (status != self._sent_status
-                                   or now - self._sent_status_at >= STATUS_HEARTBEAT):
+                                   or now - self._sent_status_at >= self.cfg.status_heartbeat):
             if not self._write(status):
                 return
             self._sent_status, self._sent_status_at = status, now
         if drive is not None and (drive != self._sent_drive
-                                  or now - self._sent_drive_at >= DRIVE_RESEND):
+                                  or now - self._sent_drive_at >= self.cfg.drive_resend):
             if not self._write(f"M {drive[0]} {drive[1]}"):
                 return
             self._sent_drive, self._sent_drive_at = drive, now

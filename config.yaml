@@ -1,0 +1,130 @@
+# Edge Fatigue Monitor settings. Every key is optional: delete one to use the built-in
+# default (the dataclasses in config.py and fatigue.py). Unknown keys are an error.
+# Pick another file with:  python drowsiness_poc.py --config my_settings.yaml
+
+# ============================================================================
+# Face Landmarker model (stage 2)
+model:
+  path: face_landmarker.task          # relative paths are next to config.py
+  # downloaded to `path` on the first run if it isn't there
+  url: https://storage.googleapis.com/mediapipe-models/face_landmarker/face_landmarker/float16/1/face_landmarker.task
+  min_detection_confidence: 0.5
+  min_presence_confidence: 0.5
+  min_tracking_confidence: 0.5
+
+# ============================================================================
+# Capture (stage 1)
+camera:
+  width: 640
+  height: 480
+  mirror: true                        # flip live camera frames like a mirror (not video files)
+
+# ============================================================================
+# Fatigue decision (stage 4)
+detector:
+  # ---- calibration
+  calibration_seconds: 3.0
+  calibration_min_samples: 10
+  baseline_adapt_tau: 120.0           # s; slow drift of the open-eye / mouth / pitch baselines
+  baseline_adapt_limit: 0.15          # baselines may drift at most +-15% from calibration
+  pitch_adapt_limit: 10.0             # degrees
+
+  # ---- eye closure (ratios are EAR / your calibrated open-eye EAR)
+  close_ratio: 0.65                   # eyes become "closed" below this...
+  open_ratio: 0.78                    # ...and only count as open again above this
+  ear_min_cutoff: 1.0                 # one-euro filter: Hz of smoothing when the eye is still
+  ear_beta: 1.0                       # one-euro filter: how fast it follows a quick blink
+  max_sample_dt: 0.25                 # s; longest gap one frame may stand for
+
+  # ---- head pose (degrees, relative to the calibrated pose; + pitch = looking down)
+  pitch_sign: 1.0                     # -1 if the HUD's pitch goes negative when you look down
+  look_down_deg: 15.0                 # beyond this, EAR is unreliable -> use blendshapes
+  yaw_single_eye_deg: 25.0            # beyond this, only the eye facing the camera counts
+  yaw_max_deg: 45.0                   # beyond this, neither eye is trusted
+  blink_closed: 0.55                  # blendshape eyeBlink score: closed above...
+  blink_open: 0.35                    # ...open again below
+
+  # ---- PERCLOS
+  perclos_window: 30.0                # s
+  perclos_min_coverage: 10.0          # s of usable eye data needed before PERCLOS counts
+  perclos_tired: 0.15
+  perclos_tired_exit: 0.11
+  perclos_drowsy: 0.25
+  perclos_drowsy_exit: 0.2
+  long_closure: 1.5                   # s of continuous closure -> DROWSY
+
+  # ---- blinks
+  blink_window: 60.0                  # s; rate and mean duration are over this window
+  lid_speed_window: 0.3               # s; peak lid speed is taken over this long
+
+  # ---- yawns (MAR threshold is calibrated: resting MAR + margin)
+  yawn_mar_margin: 0.35
+  yawn_mar_min: 0.45
+  yawn_exit_fraction: 0.7             # mouth "closes" below 70% of the way to threshold
+  yawn_min_duration: 1.5              # s
+  yawn_mask_tail: 0.5                 # s after a yawn during which eye closure is ignored
+  yawn_window: 60.0
+  yawns_tired: 2
+
+  # ---- head nods: pitch drops quickly, then comes back up
+  nod_speed: 25.0                     # deg/s downward to start a possible nod
+  nod_start_deg: 5.0
+  nod_depth: 12.0                     # must drop at least this far
+  nod_recover_deg: 6.0                # ...and come back above this
+  nod_max_duration: 3.0               # longer than this = looking down, not a nod
+  nod_window: 60.0
+  nods_tired: 1
+  nods_drowsy: 2
+  nod_lookback: 3.0                   # a nod this recent makes a lost face "impaired"
+
+  # ---- face lost / status hysteresis
+  no_face_delay: 0.5                  # s of missing face before showing NO FACE
+  face_lost_escalate: 1.0             # s of missing face (while impaired) before DROWSY
+  status_min_hold: 3.0                # s a lower status must persist before stepping down
+
+# ============================================================================
+# Spoken alerts
+speech:
+  enabled: true
+  rate: 160                           # words per minute (espeak-ng / say)
+  cooldown: 5.0                       # s; extra guard against repeats
+  # One message is picked at random each time the status changes to that state.
+  messages:
+    TIRED:
+    - Have a Redbull.
+    - YEET.
+    - Fly, you fool.
+    DROWSY:
+    - You need this Redbull.
+    - Think Fast Chucklenuts.
+    - You look like hell.
+
+# ============================================================================
+# Arduino link
+serial:
+  enabled: true
+  port: null                          # null = auto-detect /dev/ttyACM* or /dev/ttyUSB*
+  baud: 115200
+  status_heartbeat: 1.0
+  drive_resend: 0.1                   # keep well under the Arduino's DRIVE_TIMEOUT_MS
+  reconnect_every: 3.0
+  reset_wait: 2.0                     # most Arduinos reset when the port opens
+  loop_period: 0.02
+
+# ============================================================================
+# Keyboard driving (teleop.py, --drive)
+teleop:
+  default_speed: 150                  # 0..255 PWM
+  speed_step: 25
+  min_speed: 50
+  max_speed: 255
+  turn_scale: 0.7                     # spin turns at 70% of drive speed
+  hold_timeout: 0.6                   # --hold: stop if no key-repeat arrives for this long
+
+# ============================================================================
+# Per-frame log
+logging:
+  path: null                          # per-frame CSV (.csv or .csv.gz); null = off.
+                                      # --log FILE on the command line overrides this
+  flush_every: 30                     # rows between flushes to disk
+  blendshapes: true                   # one column per MediaPipe blendshape

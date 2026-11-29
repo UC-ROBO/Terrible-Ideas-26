@@ -1,12 +1,11 @@
 """
-Fatigue decision logic, kept apart from the camera and MediaPipe so it can be unit tested
-with made-up sequences and run on recorded video.
+Stage 4 - fatigue decision: turns a stream of per-frame FaceObservations into a status.
 
-    obs = observation_from_landmarks(pts, blendshapes, matrix)   # or None when no face
-    result = detector.update(now, obs)                           # -> FatigueResult
+    result = detector.update(now, obs)   # obs from features.py, or None when no face
 
 `now` is in seconds: wall-clock time for a live camera, the frame's timestamp for a video
-file, so replays behave the same as the live run.
+file, so replays behave the same as the live run. No camera or MediaPipe in here, so it is
+unit tested with made-up sequences (test_fatigue.py).
 """
 
 import math
@@ -15,11 +14,6 @@ from dataclasses import dataclass, field
 
 import numpy as np
 
-# Face mesh landmark indices, ordered p1..p6 (corner, top, top, corner, bottom, bottom)
-RIGHT_EYE = [33, 160, 158, 133, 153, 144]
-LEFT_EYE = [362, 385, 387, 263, 373, 380]
-MOUTH = [61, 291, 13, 14]  # left corner, right corner, upper inner lip, lower inner lip
-
 # Status names, plus how severe each fatigue level is (used for hysteresis)
 ALERT, TIRED, DROWSY = "ALERT", "TIRED", "DROWSY"
 NO_FACE, CALIBRATING = "NO FACE", "CALIBRATING"
@@ -27,7 +21,8 @@ SEVERITY = {ALERT: 0, TIRED: 1, DROWSY: 2}
 
 
 @dataclass
-class Config:
+class DetectorConfig:
+    """Tunables for the fatigue stage. Values come from the `detector:` section of config.yaml."""
     # ---- calibration
     calibration_seconds: float = 3.0
     calibration_min_samples: int = 10
@@ -91,22 +86,6 @@ class Config:
 
 
 @dataclass
-class FaceObservation:
-    """What the detector needs from one frame with a face in it."""
-    ear_left: float
-    ear_right: float
-    width_left: float           # eye corner-to-corner width in pixels (visibility proxy)
-    width_right: float
-    mar: float
-    pitch: float | None = None  # degrees
-    yaw: float | None = None
-    roll: float | None = None
-    blink_left: float | None = None   # blendshape eyeBlinkLeft, 0..1
-    blink_right: float | None = None
-    jaw_open: float | None = None
-
-
-@dataclass
 class FatigueResult:
     status: str
     reason: str = ""
@@ -133,59 +112,6 @@ class FatigueResult:
     roll: float | None = None
     face_lost_for: float = 0.0
     baseline_ear: float | None = None
-
-
-# --------------------------------------------------------------------------- features
-
-def eye_aspect_ratio(pts, idx):
-    p = pts[idx]
-    vertical = np.linalg.norm(p[1] - p[5]) + np.linalg.norm(p[2] - p[4])
-    horizontal = np.linalg.norm(p[0] - p[3])
-    return float(vertical / (2.0 * horizontal)) if horizontal else 0.0
-
-
-def eye_width(pts, idx):
-    return float(np.linalg.norm(pts[idx[0]] - pts[idx[3]]))
-
-
-def mouth_aspect_ratio(pts):
-    left, right, top, bottom = pts[MOUTH]
-    width = np.linalg.norm(left - right)
-    return float(np.linalg.norm(top - bottom) / width) if width else 0.0
-
-
-def head_pose_from_matrix(matrix):
-    """(pitch, yaw, roll) in degrees from MediaPipe's 4x4 facial transformation matrix.
-
-    The rotation is decomposed as R = Rz(roll) Ry(yaw) Rx(pitch). In MediaPipe's camera
-    space (y up, face looking along +z) a positive pitch tips the nose down.
-    """
-    r = np.asarray(matrix, dtype=float)[:3, :3]
-    norms = np.linalg.norm(r, axis=0)
-    r = r / np.where(norms == 0, 1, norms)  # strip any scale
-    pitch = math.degrees(math.atan2(r[2, 1], r[2, 2]))
-    yaw = math.degrees(math.asin(max(-1.0, min(1.0, -r[2, 0]))))
-    roll = math.degrees(math.atan2(r[1, 0], r[0, 0]))
-    return pitch, yaw, roll
-
-
-def observation_from_landmarks(pts, blendshapes=None, matrix=None):
-    """pts: (478, 2) landmark pixels. blendshapes: {name: score}. matrix: 4x4 or None."""
-    blendshapes = blendshapes or {}
-    pitch = yaw = roll = None
-    if matrix is not None:
-        pitch, yaw, roll = head_pose_from_matrix(matrix)
-    return FaceObservation(
-        ear_left=eye_aspect_ratio(pts, LEFT_EYE),
-        ear_right=eye_aspect_ratio(pts, RIGHT_EYE),
-        width_left=eye_width(pts, LEFT_EYE),
-        width_right=eye_width(pts, RIGHT_EYE),
-        mar=mouth_aspect_ratio(pts),
-        pitch=pitch, yaw=yaw, roll=roll,
-        blink_left=blendshapes.get("eyeBlinkLeft"),
-        blink_right=blendshapes.get("eyeBlinkRight"),
-        jaw_open=blendshapes.get("jawOpen"),
-    )
 
 
 class OneEuroFilter:
@@ -261,7 +187,7 @@ class _Baseline:
 
 class FatigueDetector:
     def __init__(self, config=None):
-        self.cfg = config or Config()
+        self.cfg = config or DetectorConfig()
         self.reset()
 
     # ----- state

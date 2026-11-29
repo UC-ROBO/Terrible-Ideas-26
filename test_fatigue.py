@@ -8,8 +8,9 @@ import unittest
 
 import numpy as np
 
-from fatigue import (ALERT, CALIBRATING, DROWSY, NO_FACE, TIRED, Config, FaceObservation,
-                     FatigueDetector, OneEuroFilter, head_pose_from_matrix)
+from fatigue import (ALERT, CALIBRATING, DROWSY, NO_FACE, TIRED, DetectorConfig as Config,
+                     FatigueDetector, OneEuroFilter)
+from features import FaceObservation, head_pose_from_matrix
 
 FPS = 30
 DT = 1.0 / FPS
