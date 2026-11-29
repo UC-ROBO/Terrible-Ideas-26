@@ -26,13 +26,7 @@ import sys
 import threading
 import time
 
-# --------------------------------------------------------------------------- tunables
-DEFAULT_SPEED = 150      # 0..255 PWM
-SPEED_STEP = 25
-MIN_SPEED, MAX_SPEED = 50, 255
-TURN_SCALE = 0.7         # spin turns at 70% of drive speed (easier to control)
-HOLD_TIMEOUT = 0.6       # --hold: stop if no key-repeat arrives for this long (s).
-                         # Must be longer than your keyboard's initial repeat delay.
+# Speeds and timings live in the `teleop:` section of config.yaml.
 
 # key -> (left direction, right direction)
 MOVES = {
@@ -46,8 +40,11 @@ ARROWS = {"A": "w", "B": "s", "C": "d", "D": "a"}  # ESC [ A/B/C/D
 
 
 class KeyboardTeleop:
-    def __init__(self, speed=DEFAULT_SPEED, hold=False):
-        self.speed = speed
+    def __init__(self, speed=None, hold=False, cfg=None):
+        from config import TeleopConfig
+
+        self.cfg = cfg or TeleopConfig()
+        self.speed = self.cfg.default_speed if speed is None else speed
         self.hold = hold
         self.move = (0, 0)
         self.last_key_at = 0.0
@@ -97,9 +94,9 @@ class KeyboardTeleop:
             elif key in STOP_KEYS:
                 self.move = (0, 0)
             elif key in ("+", "="):
-                self.speed = min(MAX_SPEED, self.speed + SPEED_STEP)
+                self.speed = min(self.cfg.max_speed, self.speed + self.cfg.speed_step)
             elif key in ("-", "_"):
-                self.speed = max(MIN_SPEED, self.speed - SPEED_STEP)
+                self.speed = max(self.cfg.min_speed, self.speed - self.cfg.speed_step)
             else:
                 return False
             self.last_key_at = time.monotonic()
@@ -109,11 +106,11 @@ class KeyboardTeleop:
     def wheel_speeds(self):
         """Current (left, right) in -255..255."""
         with self._lock:
-            if self.hold and time.monotonic() - self.last_key_at > HOLD_TIMEOUT:
+            if self.hold and time.monotonic() - self.last_key_at > self.cfg.hold_timeout:
                 self.move = (0, 0)
             left, right = self.move
             spinning = left != right
-            power = self.speed * (TURN_SCALE if spinning else 1.0)
+            power = self.speed * (self.cfg.turn_scale if spinning else 1.0)
             return int(left * power), int(right * power)
 
     def describe(self):
@@ -136,17 +133,23 @@ class KeyboardTeleop:
 
 def main():
     from arduino_link import ArduinoLink
+    from config import ConfigError, load_config
 
     ap = argparse.ArgumentParser(description="Drive the robot with the keyboard")
-    ap.add_argument("--port", help="Arduino serial port (default: auto-detect)")
-    ap.add_argument("--speed", type=int, default=DEFAULT_SPEED, help="starting speed 0..255")
+    ap.add_argument("--config", help="settings file (default: config.yaml next to this script)")
+    ap.add_argument("--port", help="Arduino serial port (default: from config, else auto-detect)")
+    ap.add_argument("--speed", type=int, help="starting speed 0..255 (default: from config)")
     ap.add_argument("--hold", action="store_true", help="only move while a key is held")
     args = ap.parse_args()
+    try:
+        cfg = load_config(args.config)
+    except ConfigError as e:
+        raise SystemExit(f"Config error: {e}")
 
-    teleop = KeyboardTeleop(args.speed, args.hold)
+    teleop = KeyboardTeleop(args.speed, args.hold, cfg.teleop)
     if not teleop.start():
         raise SystemExit("teleop.py needs an interactive terminal (run it directly or over SSH).")
-    link = ArduinoLink(args.port)
+    link = ArduinoLink(args.port, cfg.serial)
     print(__doc__.split("Keys:")[1].split("Default")[0])
 
     try:
