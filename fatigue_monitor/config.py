@@ -13,14 +13,15 @@ from pathlib import Path
 
 import yaml
 
-from fatigue import DetectorConfig
+from fatigue_monitor.core.fatigue import DetectorConfig
 
-DEFAULT_PATH = Path(__file__).with_name("config.yaml")
+PROJECT_ROOT = Path(__file__).resolve().parent.parent   # the folder holding config.yaml
+DEFAULT_PATH = PROJECT_ROOT / "config.yaml"
 
 
 @dataclass
 class ModelConfig:
-    path: str = "face_landmarker.task"   # relative paths are next to config.py
+    path: str = "models/face_landmarker.task"   # relative paths are from the project folder
     url: str = ("https://storage.googleapis.com/mediapipe-models/face_landmarker/"
                 "face_landmarker/float16/1/face_landmarker.task")
     min_detection_confidence: float = 0.5
@@ -45,6 +46,16 @@ class SpeechConfig:
         "TIRED": ["Have a Redbull.", "YEET.", "Fly, you fool."],
         "DROWSY": ["You need this Redbull.", "Think Fast Chucklenuts.", "You look like hell."],
     })
+
+
+@dataclass
+class NotificationConfig:
+    enabled: bool = True
+    # A notification pops up when the status rises to one of these
+    statuses: list = field(default_factory=lambda: ["TIRED", "DROWSY"])
+    cooldown: float = 60.0       # s before the same status notifies again (DROWSY always does)
+    timeout: float = 10.0        # s a TIRED notification stays up; DROWSY stays until dismissed
+    backend: str = "auto"        # auto, notify-send, osascript, qt (app tray icon), none
 
 
 @dataclass
@@ -82,6 +93,7 @@ class AppConfig:
     camera: CameraConfig = field(default_factory=CameraConfig)
     detector: DetectorConfig = field(default_factory=DetectorConfig)
     speech: SpeechConfig = field(default_factory=SpeechConfig)
+    notifications: NotificationConfig = field(default_factory=NotificationConfig)
     serial: SerialConfig = field(default_factory=SerialConfig)
     teleop: TeleopConfig = field(default_factory=TeleopConfig)
     logging: LoggingConfig = field(default_factory=LoggingConfig)
@@ -150,6 +162,6 @@ def config_to_dict(cfg):
 
 
 def resolve_path(p):
-    """Relative paths in the config are relative to this folder, not the working directory."""
+    """Relative paths in the config are from the project folder, not the working directory."""
     p = Path(p).expanduser()
-    return p if p.is_absolute() else Path(__file__).parent / p
+    return p if p.is_absolute() else PROJECT_ROOT / p

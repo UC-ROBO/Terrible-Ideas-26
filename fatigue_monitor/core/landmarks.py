@@ -13,7 +13,7 @@ from dataclasses import dataclass
 
 import numpy as np
 
-from config import resolve_path
+from fatigue_monitor.config import resolve_path
 
 # MediaPipe's 52 blendshape categories (from face_blendshapes.tflite), in model order.
 BLENDSHAPE_NAMES = [

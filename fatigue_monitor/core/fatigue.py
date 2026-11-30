@@ -38,7 +38,7 @@ class DetectorConfig:
     max_sample_dt: float = 0.25           # s; longest gap one frame may stand for
 
     # ---- head pose (degrees, relative to the calibrated pose; + pitch = looking down)
-    pitch_sign: float = 1.0               # set to -1 if the HUD shows pitch going negative
+    pitch_sign: float = 1.0               # set to -1 if Technical details shows pitch going negative
                                           # when you look down
     look_down_deg: float = 15.0           # beyond this, EAR is unreliable -> use blendshapes
     yaw_single_eye_deg: float = 25.0      # beyond this, only the eye facing the camera counts
@@ -256,6 +256,14 @@ class FatigueDetector:
         return self._fill(now, res)
 
     # ----- calibration
+    def calibration_progress(self, now):
+        """0..1 while calibrating (by time with a face in view), 1.0 once calibrated."""
+        if self.baseline is not None:
+            return 1.0
+        if self.calib_start is None:
+            return 0.0
+        return min(1.0, (now - self.calib_start) / self.cfg.calibration_seconds)
+
     def _calibrate(self, now, obs):
         cfg = self.cfg
         if obs is not None:

@@ -3,3 +3,4 @@ opencv-python
 numpy
 pyserial
 pyyaml
+PySide6

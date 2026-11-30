@@ -11,7 +11,7 @@ from pathlib import Path
 
 import yaml
 
-from config import DEFAULT_PATH, AppConfig, ConfigError, load_config
+from fatigue_monitor.config import DEFAULT_PATH, AppConfig, ConfigError, load_config
 
 
 def write_yaml(text):

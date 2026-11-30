@@ -7,7 +7,7 @@ import unittest
 
 import numpy as np
 
-from features import (LEFT_EYE, MOUTH, RIGHT_EYE, STABLE_POINTS, eye_aspect_ratio, eye_width,
+from fatigue_monitor.core.features import (LEFT_EYE, MOUTH, RIGHT_EYE, STABLE_POINTS, eye_aspect_ratio, eye_width,
                       frame_quality, mouth_aspect_ratio, observation_from_landmarks)
 
 

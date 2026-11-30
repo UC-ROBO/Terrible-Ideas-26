@@ -1,9 +1,9 @@
 """
 Keyboard driving for the robot, from the Pi's terminal (works over SSH, no monitor needed).
 
-    python teleop.py                     # auto-detect the Arduino
-    python teleop.py --port /dev/ttyACM0
-    python teleop.py --hold              # robot only moves while a key is held down
+    python -m fatigue_monitor.hardware.teleop                     # auto-detect the Arduino
+    python -m fatigue_monitor.hardware.teleop --port /dev/ttyACM0
+    python -m fatigue_monitor.hardware.teleop --hold              # only move while a key is held
 
 Keys:
     w / up arrow     forward             x / space   stop
@@ -16,7 +16,7 @@ another key. Terminals can't report when a key is released, so --hold works by s
 the robot shortly after key-repeat events stop arriving.
 
 The same keys also work inside the drowsiness window when running
-`python drowsiness_poc.py --drive`.
+`python app.py --drive` (window) or `python app.py --headless --drive`.
 """
 
 import argparse
@@ -41,7 +41,7 @@ ARROWS = {"A": "w", "B": "s", "C": "d", "D": "a"}  # ESC [ A/B/C/D
 
 class KeyboardTeleop:
     def __init__(self, speed=None, hold=False, cfg=None):
-        from config import TeleopConfig
+        from fatigue_monitor.config import TeleopConfig
 
         self.cfg = cfg or TeleopConfig()
         self.speed = self.cfg.default_speed if speed is None else speed
@@ -132,11 +132,11 @@ class KeyboardTeleop:
 
 
 def main():
-    from arduino_link import ArduinoLink
-    from config import ConfigError, load_config
+    from fatigue_monitor.hardware.arduino_link import ArduinoLink
+    from fatigue_monitor.config import ConfigError, load_config
 
     ap = argparse.ArgumentParser(description="Drive the robot with the keyboard")
-    ap.add_argument("--config", help="settings file (default: config.yaml next to this script)")
+    ap.add_argument("--config", help="settings file (default: config.yaml in the project folder)")
     ap.add_argument("--port", help="Arduino serial port (default: from config, else auto-detect)")
     ap.add_argument("--speed", type=int, help="starting speed 0..255 (default: from config)")
     ap.add_argument("--hold", action="store_true", help="only move while a key is held")
@@ -148,7 +148,7 @@ def main():
 
     teleop = KeyboardTeleop(args.speed, args.hold, cfg.teleop)
     if not teleop.start():
-        raise SystemExit("teleop.py needs an interactive terminal (run it directly or over SSH).")
+        raise SystemExit("Teleop needs an interactive terminal (run it directly or over SSH).")
     link = ArduinoLink(args.port, cfg.serial)
     print(__doc__.split("Keys:")[1].split("Default")[0])
 

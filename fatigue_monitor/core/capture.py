@@ -109,6 +109,27 @@ class VideoFileSource:
         self.cap.release()
 
 
+def list_cameras(max_index=4):
+    """[(label, source)] of cameras worth offering, without opening them.
+
+    On Linux this reads /sys, which names each camera and skips the extra metadata node
+    most USB webcams register (index != 0). Elsewhere it offers the first few numbers.
+    """
+    root = Path("/sys/class/video4linux")
+    if root.is_dir():
+        cams = []
+        for dev in sorted(root.glob("video*"), key=lambda p: int(p.name[5:] or 0)):
+            try:
+                if (dev / "index").read_text().strip() != "0":
+                    continue
+                name = (dev / "name").read_text().strip().split(":")[0]
+            except OSError:
+                continue
+            cams.append((name or dev.name, dev.name[5:]))
+        return cams
+    return [(f"Camera {i}", str(i)) for i in range(max_index)]
+
+
 def open_source(source, camera_cfg):
     """source: "0", "1", ... (camera number), "/dev/videoN", or a path to a video file."""
     source = str(source)

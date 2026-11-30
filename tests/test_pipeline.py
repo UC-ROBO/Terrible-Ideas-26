@@ -12,12 +12,12 @@ import unittest
 
 import numpy as np
 
-from capture import Frame
-from fatigue import ALERT, CALIBRATING, DROWSY, FatigueDetector
-from frame_logger import FrameLogger
-from landmarks import BLENDSHAPE_NAMES, FaceLandmarks
-from pipeline import STAGES, Pipeline
-from test_features import make_face
+from fatigue_monitor.core.capture import Frame
+from fatigue_monitor.core.fatigue import ALERT, CALIBRATING, DROWSY, FatigueDetector
+from fatigue_monitor.core.frame_logger import FrameLogger
+from fatigue_monitor.core.landmarks import BLENDSHAPE_NAMES, FaceLandmarks
+from fatigue_monitor.core.pipeline import STAGES, Pipeline
+from tests.test_features import make_face
 
 FPS = 30
 

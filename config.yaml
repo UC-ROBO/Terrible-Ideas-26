@@ -1,11 +1,11 @@
 # Edge Fatigue Monitor settings. Every key is optional: delete one to use the built-in
-# default (the dataclasses in config.py and fatigue.py). Unknown keys are an error.
-# Pick another file with:  python drowsiness_poc.py --config my_settings.yaml
+# default (the dataclasses in fatigue_monitor/config.py and core/fatigue.py). Unknown keys are an error.
+# Pick another file with:  python app.py --config my_settings.yaml
 
 # ============================================================================
 # Face Landmarker model (stage 2)
 model:
-  path: face_landmarker.task          # relative paths are next to config.py
+  path: models/face_landmarker.task   # relative paths are from this folder
   # downloaded to `path` on the first run if it isn't there
   url: https://storage.googleapis.com/mediapipe-models/face_landmarker/face_landmarker/float16/1/face_landmarker.task
   min_detection_confidence: 0.5
@@ -37,7 +37,7 @@ detector:
   max_sample_dt: 0.25                 # s; longest gap one frame may stand for
 
   # ---- head pose (degrees, relative to the calibrated pose; + pitch = looking down)
-  pitch_sign: 1.0                     # -1 if the HUD's pitch goes negative when you look down
+  pitch_sign: 1.0                     # -1 if Technical details shows pitch < 0 looking down
   look_down_deg: 15.0                 # beyond this, EAR is unreliable -> use blendshapes
   yaw_single_eye_deg: 25.0            # beyond this, only the eye facing the camera counts
   yaw_max_deg: 45.0                   # beyond this, neither eye is trusted
@@ -98,6 +98,15 @@ speech:
     - You need this Redbull.
     - Think Fast Chucklenuts.
     - You look like hell.
+
+# ============================================================================
+# System notifications (desktop pop-ups) when the driver gets tired or drowsy
+notifications:
+  enabled: true
+  statuses: [TIRED, DROWSY]     # pop up when the status rises to one of these
+  cooldown: 60.0                # s before the same status notifies again (DROWSY always does)
+  timeout: 10.0                 # s a TIRED notification stays up; DROWSY stays until dismissed
+  backend: auto                 # auto, notify-send (Linux), osascript (macOS), qt (app tray), none
 
 # ============================================================================
 # Arduino link
