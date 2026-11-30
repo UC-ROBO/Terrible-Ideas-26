@@ -1,5 +1,5 @@
 """
-Serial link from the Raspberry Pi to the Arduino, shared by drowsiness_poc.py and teleop.py.
+Serial link from the Raspberry Pi to the Arduino, shared by the monitor and teleop.
 
 Protocol (115200 baud, one message per line):
     ALERT | TIRED | DROWSY | NOFACE | CALIBRATING   drowsiness status
@@ -18,7 +18,7 @@ import glob
 import threading
 import time
 
-from config import SerialConfig
+from fatigue_monitor.config import SerialConfig
 
 
 class ArduinoLink:

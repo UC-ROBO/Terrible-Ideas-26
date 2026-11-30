@@ -5,7 +5,7 @@ The one-way pipeline: each stage only consumes the previous stage's output.
     2 landmarks    landmarks.py   MediaPipe Face Landmarker -> FaceLandmarks | None
     3 features     features.py    EAR, MAR, head pose, quality -> FaceObservation, FrameQuality
     4 decision     fatigue.py     PERCLOS, blinks, yawns, nods -> FatigueResult (status)
-    5 outputs      outputs.py     serial to the Arduino, speech, console, HUD window
+    5 outputs      alerts/        serial to the Arduino, speech, notifications (+ the app window)
 
 The per-frame logger (frame_logger.py) records every stage's output and how long each took.
 Pipeline.step() runs stages 1-4 and returns a FrameRecord; the caller sends it to the
@@ -17,7 +17,7 @@ from dataclasses import dataclass, field
 
 import cv2
 
-from features import frame_quality, observation_from_landmarks
+from fatigue_monitor.core.features import frame_quality, observation_from_landmarks
 
 STAGES = ("capture", "preprocess", "landmarks", "features", "decision")
 
@@ -25,7 +25,7 @@ STAGES = ("capture", "preprocess", "landmarks", "features", "decision")
 @dataclass
 class FrameRecord:
     frame: object                 # capture.Frame
-    image: object                 # BGR image after mirroring (what the HUD draws on)
+    image: object                 # BGR image after mirroring (what the window shows)
     face: object                  # landmarks.FaceLandmarks | None
     obs: object                   # features.FaceObservation | None
     quality: object               # features.FrameQuality

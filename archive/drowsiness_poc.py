@@ -1,4 +1,10 @@
 """
+ARCHIVED - the original proof of concept, kept for reference.
+
+Replaced by app.py: the desktop app, or `python app.py --headless` for the same terminal-only
+use. This file still runs (python archive/drowsiness_poc.py ...) and uses the current
+pipeline, but with the old OpenCV HUD window below instead of the desktop app.
+
 Drowsiness detection - proof of concept (Raspberry Pi + Arduino).
 
 A one-way pipeline (see pipeline.py):
@@ -40,16 +46,121 @@ from pathlib import Path
 if sys.platform.startswith("linux") and Path("/usr/share/fonts").is_dir():
     os.environ.setdefault("QT_QPA_FONTDIR", "/usr/share/fonts")
 
-from arduino_link import ArduinoLink  # noqa: E402
-from capture import open_source  # noqa: E402
-from config import ConfigError, load_config, resolve_path  # noqa: E402
-from fatigue import FatigueDetector  # noqa: E402
-from frame_logger import FrameLogger  # noqa: E402
-from landmarks import FaceTracker  # noqa: E402
-from outputs import AlertOutputs, Display, Speaker  # noqa: E402
-from pipeline import Pipeline  # noqa: E402
-from teleop import KeyboardTeleop  # noqa: E402
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))   # the project folder
 
+import cv2  # noqa: E402
+
+from fatigue_monitor.hardware.arduino_link import ArduinoLink  # noqa: E402
+from fatigue_monitor.core.capture import open_source  # noqa: E402
+from fatigue_monitor.config import ConfigError, load_config, resolve_path  # noqa: E402
+from fatigue_monitor.core.fatigue import FatigueDetector  # noqa: E402
+from fatigue_monitor.core.frame_logger import FrameLogger  # noqa: E402
+from fatigue_monitor.core.landmarks import FaceTracker  # noqa: E402
+from fatigue_monitor.alerts.outputs import AlertOutputs  # noqa: E402
+from fatigue_monitor.alerts.speech import Speaker  # noqa: E402
+from fatigue_monitor.core.fatigue import CALIBRATING, DROWSY  # noqa: E402
+from fatigue_monitor.core.features import LEFT_EYE, MOUTH, RIGHT_EYE  # noqa: E402
+from fatigue_monitor.core.pipeline import Pipeline  # noqa: E402
+from fatigue_monitor.hardware.teleop import KeyboardTeleop  # noqa: E402
+
+
+# --------------------------------------------------------------------------- old HUD window
+
+COLOURS = {  # BGR
+    "ALERT": (80, 200, 80),
+    "TIRED": (0, 165, 255),
+    "DROWSY": (0, 0, 255),
+    "CALIBRATING": (200, 200, 200),
+    "NO FACE": (150, 150, 150),
+}
+
+
+def put(frame, text, y, colour=(255, 255, 255), scale=0.6, thickness=1):
+    cv2.putText(frame, text, (15, y), cv2.FONT_HERSHEY_SIMPLEX, scale, colour, thickness, cv2.LINE_AA)
+
+
+def darken(frame, x1, y1, x2, y2, alpha=0.55):
+    """Dim a rectangle so text drawn on it stays readable, without outlining each line."""
+    roi = frame[y1:y2, x1:x2]
+    frame[y1:y2, x1:x2] = (roi * (1 - alpha)).astype(frame.dtype)
+
+
+class Display:
+    """Draws the HUD and reads keys. show() returns "quit", "recalibrate" or None."""
+
+    WINDOW = "Drowsiness PoC"
+
+    def __init__(self, detector_cfg, arduino=None, teleop=None):
+        self.cfg = detector_cfg
+        self.arduino = arduino
+        self.teleop = teleop
+        self.fps, self._fps_t, self._fps_n = 0.0, time.monotonic(), 0
+
+    def show(self, record):
+        now = time.monotonic()
+        self._fps_n += 1
+        if now - self._fps_t >= 1.0:
+            self.fps, self._fps_t, self._fps_n = self._fps_n / (now - self._fps_t), now, 0
+
+        frame = record.image.copy()
+        pts = record.face.pts if record.face is not None else None
+        self.draw_hud(frame, record.result, pts, record.timings.get("landmarks"))
+        cv2.imshow(self.WINDOW, frame)
+        key = cv2.waitKey(1) & 0xFF
+        if key == ord("q"):
+            return "quit"
+        if key == ord("c"):
+            return "recalibrate"
+        if self.teleop and key != 255:
+            self.teleop.handle_key(chr(key))
+        return None
+
+    def draw_hud(self, frame, res, pts, landmarks_ms=None):
+        cfg, arduino, teleop = self.cfg, self.arduino, self.teleop
+        h, w = frame.shape[:2]
+        if pts is not None:
+            for i in LEFT_EYE + RIGHT_EYE + MOUTH:
+                cv2.circle(frame, tuple(pts[i].astype(int)), 2, (255, 255, 0), -1)
+        status = res.status
+        colour = COLOURS[status]
+        darken(frame, 0, 0, min(w, 460), 290)
+        darken(frame, 0, h - (60 if teleop else 35), min(w, 420), h)
+        put(frame, status, 40, colour, scale=1.1, thickness=2)
+        if res.reason:
+            put(frame, res.reason, 65, colour)
+        if status == CALIBRATING:
+            put(frame, "Look at the camera, eyes open, mouth closed", 65)
+        if res.ear is not None:
+            base_txt = f" (baseline {res.baseline_ear:.3f})" if res.baseline_ear else ""
+            put(frame, f"EAR {res.ear:.3f}{base_txt}", 95)
+        if res.ratio is not None:
+            put(frame, f"Eye open {res.ratio * 100:.0f}%  [{res.eye_source}]"
+                + ("  CLOSED" if res.closed else ""), 120)
+        if res.mar is not None:
+            thr = f" / yawn > {res.yawn_threshold:.2f}" if res.yawn_threshold else ""
+            put(frame, f"MAR {res.mar:.2f}{thr}", 145)
+        if res.pitch is not None:
+            put(frame, f"Pitch {res.pitch:+.0f}  yaw {res.yaw:+.0f}  roll {res.roll:+.0f}", 170)
+        perclos = f"{res.perclos * 100:.0f}%" if res.perclos_valid else "warming up"
+        put(frame, f"PERCLOS ({int(cfg.perclos_window)}s) {perclos}", 195)
+        put(frame, f"Eyes closed {res.closure:.1f}s  (longest {res.longest_closure:.1f}s)", 220)
+        put(frame, f"Blinks {res.blink_rate:.0f}/min  {res.blink_duration * 1000:.0f} ms"
+            f"  lid {res.close_speed:.1f}/{res.reopen_speed:.1f}", 245)
+        put(frame, f"Yawns {res.yawns}  nods {res.nods}  (last {int(cfg.yawn_window)}s)", 270)
+        link = "off" if not arduino else ("ok" if arduino.connected else "--")
+        lm = f"  mesh {landmarks_ms:.0f} ms" if landmarks_ms is not None else ""
+        put(frame, f"q: quit  c: recalibrate  {self.fps:.0f} FPS{lm}  Arduino {link}",
+            h - 15, (180, 180, 180), scale=0.5)
+        if teleop:
+            put(frame, f"Drive: {teleop.describe()}", h - 40, (255, 255, 255), scale=0.5)
+        if status == DROWSY:
+            cv2.rectangle(frame, (0, 0), (w - 1, h - 1), colour, 12)
+
+    def close(self):
+        cv2.destroyAllWindows()
+
+
+# --------------------------------------------------------------------------- main
 
 def parse_args():
     ap = argparse.ArgumentParser(description="Realtime drowsiness detector")

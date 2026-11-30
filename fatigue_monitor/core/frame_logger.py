@@ -13,9 +13,9 @@ import csv
 import gzip
 from dataclasses import fields
 
-from features import FaceObservation, FrameQuality
-from landmarks import BLENDSHAPE_NAMES
-from pipeline import STAGES
+from fatigue_monitor.core.features import FaceObservation, FrameQuality
+from fatigue_monitor.core.landmarks import BLENDSHAPE_NAMES
+from fatigue_monitor.core.pipeline import STAGES
 
 # Columns taken from FatigueResult, in this order
 RESULT_COLUMNS = [
